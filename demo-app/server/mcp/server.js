@@ -340,7 +340,7 @@ async function executeToolLogic(name, args, userSub, tenant, bearerToken) {
           error: `Access denied: you do not have share permissions for document:${documentId}.`,
         };
       }
-      // CIBA approval already confirmed upstream (simulator.js / llm.js)
+      // CIBA approval already confirmed upstream (simulator.js)
       // before this tool is invoked. The MCP server records the share.
       console.log(`[MCP Server] Share approved: ${documentId} -> ${recipientEmail}`);
       return {

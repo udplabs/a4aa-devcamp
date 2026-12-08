@@ -71,7 +71,7 @@ Need guidance at any point? Click the **Request Help** button in the Launch Pad,
 
 You've already activated your Auth0 tenant above. The lab runs in **GitHub Codespaces**, with nothing to install locally.
 
-![Nexus system architecture: the whole app, including the API, MCP server, and CRM mock, runs inside one GitHub Codespace or locally, with only Auth0, FGA, and the LLM external](images/architecture.png)
+![Nexus system architecture: the whole app, including the API, MCP server, and CRM mock, runs inside one GitHub Codespace or locally, with only Auth0 and FGA external](images/architecture.png)
 
 ## Prerequisites
 
@@ -228,21 +228,6 @@ read:tenant_settings
 read:agents
 delete:agents
 ```  
-</details>
-
-<details>
-  <summary> 
-    Optional: bring your own OpenAI key.
-  </summary>
-
-If you have an OpenAI API key you would like to use, add it to the same `.env` file:
-
-```
- OPENAI_API_KEY=<your-openai-api-key>
- ```
-
-If you don't have one, no worries, leave it blank. Nexus detects a missing key automatically and uses the simulator instead so no other change needed.
-
 </details>
 
 #### <span style="font-variant: small-caps">Congrats!</span>

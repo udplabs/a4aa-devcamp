@@ -11,9 +11,8 @@ import { acmePort } from "../utils/publicUrl.js";
 // for high-risk tools -- see ../middleware/agent-auth.js.
 //
 // This tool shape is framework-agnostic on purpose so
-// ../llm.js can swap the simulator/OpenAI path for the Claude
-// Agent SDK without touching the MCP, Token Vault, FGA, or CIBA
-// layers. See the FUTURE comment in ../llm.js.
+// ../simulator.js can be swapped for a real LLM agent without
+// touching the MCP, Token Vault, FGA, or CIBA layers.
 // =============================================================
 
 export const toolRegistry = {

@@ -10,6 +10,8 @@
     "build": "vite build",
     "start": "node server/index.js",
     "test:provision": "node scripts/test-provision.js",
+    "test": "vitest run",
+    "test:watch": "vitest",
     "test:hooks": "node scripts/test-hooks.js"
   },
   "dependencies": {
@@ -20,13 +22,13 @@
     "express": "^4.21.0",
     "express-oauth2-jwt-bearer": "^1.6.0",
     "marked": "^14.1.2",
-    "openai": "^4.73.0",
     "react": "^18.3.1",
     "react-dom": "^18.3.1"
   },
   "devDependencies": {
     "@vitejs/plugin-react": "^4.3.1",
     "concurrently": "^9.0.1",
-    "vite": "^5.4.3"
+    "vite": "^5.4.3",
+    "vitest": "^2.1.9"
   }
 }

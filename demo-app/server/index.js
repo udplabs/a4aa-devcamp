@@ -16,7 +16,7 @@ try {
 
 import express from "express";
 import cors from "cors";
-import { processMessage as simulatorProcessMessage } from "./simulator.js";
+import { processMessage } from "./simulator.js";
 import { validateAccessToken, extractUser } from "./middleware/auth.js";
 import {
   initiateCIBA,
@@ -124,18 +124,6 @@ function writeEnv(vars) {
     if (!updated.has(k)) result.push(`${k}=${v}`);
   }
   fs.writeFileSync(envPath, result.join("\n"), "utf-8");
-}
-
-// Use OpenAI LLM when API key is available, otherwise fall back to pattern matching
-const useLLM = !!process.env.OPENAI_API_KEY;
-let processMessage = simulatorProcessMessage;
-
-if (useLLM) {
-  const llm = await import("./llm.js");
-  processMessage = llm.processMessage;
-  console.log("[Server] Using OpenAI LLM for chat responses");
-} else {
-  console.log("[Server] No OPENAI_API_KEY found, using pattern-matching simulator");
 }
 
 const app = express();

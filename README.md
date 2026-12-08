@@ -65,7 +65,6 @@ A standalone, Vercel-deployable mock CRM OAuth2 server and activities API. `demo
 
 - Node 20+
 - An Auth0 tenant (free dev tenant works)
-- Optional: an OpenAI API key or LiteLLM proxy for real LLM responses. Without one, the server falls back to a deterministic pattern-matching simulator.
 
 ### First-time setup
 

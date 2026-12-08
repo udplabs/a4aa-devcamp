@@ -102,11 +102,7 @@ demo-app/
 │
 ├── server/
 │   ├── index.js                  ← API :3000, mounts hooks + tenant middleware + /api/config + static SPA
-│   ├── llm.js                    ← OpenAI tool-calling loop, tenant-threaded
-│   ├── llm/
-│   │   ├── prompts.js             ← system prompt for the real-LLM path
-│   │   └── tools.js               ← tool registry converted to OpenAI function-calling format
-│   ├── simulator.js              ← pattern-matching fallback when no API key
+│   ├── simulator.js              ← pattern-matching agent runtime (no LLM or API key)
 │   │
 │   ├── platform/
 │   │   ├── hooks.js              ← request / create / update / destroy lifecycle
@@ -144,7 +140,7 @@ demo-app/
 │   │   └── toolLog.js            ← structured tool call event log (streamed to the UI)
 │   │
 │   ├── tools/
-│   │   └── registry.js           ← framework-agnostic tool definitions shared by llm.js + simulator.js
+│   │   └── registry.js           ← framework-agnostic tool definitions shared by simulator.js
 │   │
 │   ├── utils/
 │   │   ├── port.js               ← port resolution helper
@@ -200,7 +196,7 @@ npm run dev
 
 There's no `.env.sample` to copy; create the file yourself. If you start the app before adding these three values, the setup screen tells you exactly which ones are missing.
 
-`npm run dev` boots Vite (frontend) plus the Express API on :3000, the MCP server on :3001, the CRM mock on :3002, and the Acme partner agent on :3003. Ports 3001, 3002, and 3003 must be **public** in the Codespace (the devcontainer tries to set this for you): Auth0 calls the CRM mock, fetches Acme's CIMD, and the MCP server's URL is its resource identifier. Without an `OPENAI_API_KEY` the agent uses the deterministic pattern-matching simulator. See [`../lab-guide/01-prerequisites.md`](../lab-guide/01-prerequisites.md) for the full participant-facing walkthrough, including where the initial `.env` values come from and the in-app **Provision Resources** step.
+`npm run dev` boots Vite (frontend) plus the Express API on :3000, the MCP server on :3001, the CRM mock on :3002, and the Acme partner agent on :3003. Ports 3001, 3002, and 3003 must be **public** in the Codespace (the devcontainer tries to set this for you): Auth0 calls the CRM mock, fetches Acme's CIMD, and the MCP server's URL is its resource identifier. See [`../lab-guide/01-prerequisites.md`](../lab-guide/01-prerequisites.md) for the full participant-facing walkthrough, including where the initial `.env` values come from and the in-app **Provision Resources** step.
 
 ### Running locally (not recommended)
 
@@ -225,7 +221,6 @@ Only `AUTH0_DOMAIN`, `AUTH0_MGMT_CLIENT_ID`, and `AUTH0_MGMT_CLIENT_SECRET` need
 | Third-party agent | `ACME_CIMD_URL` (override Acme's CIMD URL, e.g. a tunnel when not in Codespaces), `ACME_MCP_SERVER_URL` |
 | FGA (Module 06) | `FGA_API_URL`, `FGA_API_AUDIENCE`, `FGA_API_TOKEN_ISSUER`, `FGA_CLIENT_ID`, `FGA_CLIENT_SECRET` |
 | CRM connection (Module 04) | `CRM_CLIENT_ID`, `CRM_CLIENT_SECRET` |
-| LLM | `OPENAI_API_KEY`, `OPENAI_BASE_URL`, `LLM_MODEL` |
 
 `.env*` is entirely gitignored; there is no sample file committed to the repo. Create `.env` yourself (see "Running" above).
 
@@ -240,7 +235,6 @@ This app runs each previously-simulated module against real Auth0 once your tena
 | Token Vault | A CRM federated connection is provisioned + employee access token present | Simulates minting and refresh |
 | CIBA | `AUTH0_CIBA_CLIENT_ID` is set | In-memory approve/deny via `/api/ciba/*` |
 | CRM API | Mocked on :3002 | same |
-| LLM | `OPENAI_API_KEY` set | Pattern-matching simulator |
 
 ## Production and Docker
 

@@ -13,7 +13,7 @@ For a single end-to-end prompt, the trace looks roughly like:
 
 ```
 Authenticated request from user: auth0|<alice-sub>
-[LLM] Tool call: search_documents { query: "Q3 roadmap" }
+[Agent] Tool call: search_documents { query: "Q3 roadmap" }
 [MCP Client] Exchanging user token for MCP-scoped token...
 [MCP Client] Token exchange successful -- MCP token acquired
 [MCP Server] Tool call: search_documents, sub=auth0|<alice-sub>, scopes=mcp:docs:search,...

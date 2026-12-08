@@ -1,17 +1,17 @@
 // =============================================================
-// Pattern-matching Simulator -- default agent runtime
+// Pattern-matching Simulator -- the agent runtime
 //
-// Runs when OPENAI_API_KEY is absent. Detects intent from simple
-// regex matches and routes to the MCP-backed tool registry.
+// Detects intent from simple regex matches and routes to the
+// MCP-backed tool registry. No LLM or API key is involved.
 //
 // All tools route through the MCP client (see ../tools/registry.js
 // -> executeTool -> ../mcp/client.js). Authorization (scope, FGA,
 // Token Vault) happens at the MCP server boundary -- this file is
 // just the "what did the user ask for" layer.
 //
-// FUTURE: Swapping this module for the Claude Agent SDK only
-// requires rewriting processMessage(); the registry and MCP
-// layers stay identical. See ../llm.js for the parallel comment.
+// Swapping this module for a real LLM agent only requires
+// rewriting processMessage(); the registry and MCP layers stay
+// identical.
 // =============================================================
 
 import { checkToolAuthorization, revokeConsent } from "./middleware/agent-auth.js";
@@ -64,6 +64,7 @@ export async function processMessage(message, _conversationHistory, user, tenant
   }
 
   // Route through MCP (scope, audience, OBO enforced there).
+  console.log(`[Agent] Tool call: ${intent.toolName}`, intent.parameters);
   try {
     const result = await executeTool(
       intent.toolName,

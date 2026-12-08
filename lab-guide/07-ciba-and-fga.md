@@ -143,29 +143,29 @@ The message sent is human-readable and surfaces exactly what the user is approvi
 
 Auth0 restricts **binding_message** to a narrow character set, so emails and punctuation are sanitized before the **/bc-authorize** call.
 
-#### Step 3: the **share_document** gate in the LLM path
+#### Step 3: the **share_document** gate
 
-In **server/llm.js**, when the authorization check returns **requiresConsent: true** for **share_document**, the gate fires before the tool reaches the MCP server:
+In **server/simulator.js**, when the authorization check returns **requiresConsent: true** for **share_document**, the gate fires before the tool reaches the MCP server:
 
 ```js
 // checkToolAuthorization returns { authorized, requiresConsent, cibaInfo }
 // when share_document is detected and no approval is in place yet.
-const authResult = await checkToolAuthorization(user.sub, user.scope, toolName);
+const authResult = checkToolAuthorization(user.sub, user.scope, intent.toolName);
 
 if (!authResult.authorized && authResult.requiresConsent) {
   const bindingMessage = buildDocShareBindingMessage({
-    documentTitle: parameters.documentTitle,
-    recipientEmail: parameters.recipientEmail,
+    documentTitle: intent.parameters.documentTitle,
+    recipientEmail: intent.parameters.recipientEmail,
   });
-  const ciba = await initiateCIBA(user.sub, user.email, toolName, "mcp:docs:share", bindingMessage, tenant);
+  const ciba = await initiateCIBA(user.sub, user.email, intent.toolName, "mcp:docs:share", bindingMessage, tenant);
   return {
     message: `External sharing requires your approval. Check your device: "${bindingMessage}"`,
-    pendingCIBA: { ...ciba, toolName },
+    pendingCIBA: { ...ciba, toolName: intent.toolName },
   };
 }
 ```
 
-The same gate runs in **server/simulator.js** (the pattern-matching fallback used when the OpenAI call is unavailable), so every code path requires CIBA approval before the share executes.
+Every share goes through this gate, so no path reaches the MCP server without CIBA approval first.
 
 #### Step 4: the CIBA endpoints
 
@@ -176,7 +176,7 @@ import {
   initiateCIBA, checkCIBAStatus, approveCIBA, denyCIBA, listPendingCIBA,
 } from "./middleware/ciba.js";
 
-// The binding message is built upstream (in llm.js / simulator.js) and
+// The binding message is built upstream (in simulator.js) and
 // forwarded in the request body so this endpoint stays generic.
 app.post("/api/ciba/initiate", validateAccessToken, async (req, res) => {
   const user = extractUser(req);

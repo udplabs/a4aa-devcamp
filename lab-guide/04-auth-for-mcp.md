@@ -231,13 +231,13 @@ WWW-Authenticate: Bearer error="insufficient_scope", scope="mcp:docs:share",
 
 ### Route the agent's tool calls through MCP
 
-In **server/llm.js**, all tools route through **executeTool**:
+In **server/simulator.js**, all tools route through **executeTool**:
 
 ```js
 import { executeTool } from "./tools/registry.js";
 
-// inside processMessage, after the CIBA gate (explained in a later module):
-result = await executeTool(toolName, parameters, user.accessToken);
+// inside processMessage, after the authorization gate (explained in a later module):
+result = await executeTool(intent.toolName, intent.parameters, user.accessToken);
 ```
 
 **executeTool** calls **mcpClient.callTool**, which runs the OBO exchange (`getToken`) before every MCP request.
