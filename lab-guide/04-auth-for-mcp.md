@@ -1,6 +1,6 @@
 ## Objective *(~10 min)*
 
-![Architecture](images/04-architecture.png)
+![Architecture](./assets/images/04-architecture.png)
 
 Your two agents, first-party Nexus and third-party Acme, now have identities but neither can call a tool yet.
 
@@ -64,7 +64,7 @@ This module wires four features in one flow:
 
 This is the ceiling on what an employee's token can carry through this client. The employee's own role (RBAC) narrows it further.
 
-![nexus-agent-obo user-delegated access with the mcp:* scopes granted](images/04-first-party-access.png)
+![nexus-agent-obo user-delegated access with the mcp:* scopes granted](./assets/images/04-first-party-access.png)
 
 The MCP client is now configured and can perform OBO token exchanges.
 
@@ -84,7 +84,7 @@ To implement those decisions, on the same **Application Access** tab:
     - `mcp:docs:read`
 3. Select **Grant Access**.
 
-![nexus-agent-obo user-delegated access with the mcp:* scopes granted](images/04-third-party-access.png)
+![nexus-agent-obo user-delegated access with the mcp:* scopes granted](./assets/images/04-third-party-access.png)
 
 This grant is what Auth0 enforces. When Acme requests all five scopes, the token it receives carries only these two.
 
@@ -244,7 +244,7 @@ result = await executeTool(intent.toolName, intent.parameters, user.accessToken)
 
 ## Checkpoint
 
-![module complete](images/04-module-complete.png)
+![module complete](./assets/images/04-module-complete.png)
 
 Use the **Run Checks** button on the left of the Nexus app page. The in-app verifier confirms everything is set up properly.
 

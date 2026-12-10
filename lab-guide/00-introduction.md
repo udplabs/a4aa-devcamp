@@ -24,7 +24,7 @@ You have identitifed 5 blockers between where the server is now and a production
 
 ## The solution
 
-![end to end flow](images/end-to-end.png)
+![end to end flow](./assets/images/end-to-end.png)
 
 With Auth0 for AI Agents, we're going to close these gaps. Using Agent as Principal and OBO Token Exchange, we give the agent a durable identity and carry the employee's **sub** through the exchange. Once that is in place, token Vault, CIBA, and FGA all have the signals they need. We will be setting up:
 

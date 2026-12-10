@@ -1,6 +1,6 @@
 ## Objective *(~10 min)*
 
-![Architecture](images/05-architecture.png)
+![Architecture](./assets/images/05-architecture.png)
 
 Now we can idenitfy our first and third party agents.
 
@@ -37,9 +37,9 @@ When you clicked **Provision Resources**, the app created everything Nexus needs
 
 Everything from here on assumes you're logged in.
 
-![first party agent login](images/05-first-login.png)
-![CIBA initiation](images/05-first-login-qr.png)
-![Logged in on Nexus](images/05-first-logged-in.png)
+![first party agent login](./assets/images/05-first-login.png)
+![CIBA initiation](./assets/images/05-first-login-qr.png)
+![Logged in on Nexus](./assets/images/05-first-logged-in.png)
 
 ## Connect to Acme's agent as the same user
 
@@ -64,19 +64,19 @@ Acme discovers the MCP server and Auth0 on its own (the 401 → PRM → AS metad
 -  `alice@docagent.demo` / `DevCamp1!`
 - if you just logged in on Nexus, Auth0 will notice the session on the other application and send you a Guardian notification to login
 
-![Acme push sent](images/05-third-login.png)
+![Acme push sent](./assets/images/05-third-login.png)
 
 ### Step 3: Consent to allow Acme's Agent to act on your behalf
 
 - **This is the first and only consent screen in this lab.** 
 
-![Acme consent](images/05-third-consent.png)
+![Acme consent](./assets/images/05-third-consent.png)
 
 Every other application you've used is first-party, so Auth0 skips the prompt. Acme is a third party, so Auth0 shows Acme's `client_name` and the scopes it will actually receive, and asks you to approve.
 
 *You should see: "Acme connected." with the granted scope `mcp:docs:search mcp:docs:read`.*
 
-![Acme logged in](images/05-third-granted.png)
+![Acme logged in](./assets/images/05-third-granted.png)
 
 Both agents now hold a live token for the same employee. The end-to-end run compares them side by side.
 
@@ -228,7 +228,7 @@ app.post("/api/chat", validateAccessToken, async (req, res) => {
 
 ## Checkpoint
 
-![Module complete](images/05-module-complete.png)
+![Module complete](./assets/images/05-module-complete.png)
 
 Use the **Run Checks** button on the left of the Nexus app page. The in-app verifier confirms all conditions automatically:
 

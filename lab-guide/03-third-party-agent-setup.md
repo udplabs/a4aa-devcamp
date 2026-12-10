@@ -1,6 +1,6 @@
 ## Objective *(~10 min)*
 
-![Architecture](images/03-architecture.png)
+![Architecture](./assets/images/03-architecture.png)
 
 Our Nexus MCP doesn't just want to talk to its own first-party agent. In the real world, third party agents might need to talk to it as well.
 
@@ -54,7 +54,7 @@ curl -i https://$CODESPACE_NAME-3001.app.github.dev/mcp/tools
 
 *You should see: `401` with `WWW-Authenticate: Bearer resource_metadata="https://...-3001.app.github.dev/.well-known/oauth-protected-resource"`.*
 
-![Architecture](images/03-www-prm.png)
+![Architecture](./assets/images/03-www-prm.png)
 
 This call points it to the `.well-known/oauth-protected-resource` endpoint:
 
@@ -64,7 +64,7 @@ curl https://$CODESPACE_NAME-3001.app.github.dev/.well-known/oauth-protected-res
 
 *You should see: `resource` (the MCP server's URL), `authorization_servers` (your Auth0 tenant), and the five `mcp:*` scopes.*
 
-![prm endpoint](images/03-prm-endpoint.png)
+![prm endpoint](./assets/images/03-prm-endpoint.png)
 
 Then Auth0's own metadata, which the PRM points to:
 
@@ -117,7 +117,7 @@ Notice three things:
 
 *You should see: a new application named **Acme Partner Agent**. In **Settings**, its client is identified by the CIMD URL, it's a third-party application, and there's no client secret.*
 
-![CIMD preview](images/03-cimd-preview.png)
+![CIMD preview](./assets/images/03-cimd-preview.png)
 
 Auth0 stores a copy of the metadata, but the partner's hosted document stays the source of truth. If Acme changes it (say, a new redirect URI), you pull the update with **Refresh Client Metadata** until dynamic CIMD is supported.
 
@@ -129,13 +129,13 @@ Auth0 stores a copy of the metadata, but the partner's hosted document stays the
 
 *You should see: a second agent record with its own `agt_...` ID, distinct from your first-party agent's.*
 
-![agent access](images/03-agent-access.png)
+![agent access](./assets/images/03-agent-access.png)
 
 Once linked, every token Acme obtains through a normal login carries `act.sub` = this agent's ID and `client_profile: "ai_agent"`. Tenant logs record the agent ID on every token issuance, so the partner's activity is auditable separately from your own agent's.
 
 ## Checkpoint
 
-![module complete](images/03-module-complete.png)
+![module complete](./assets/images/03-module-complete.png)
 
 Use the **Run Checks** button on the left of the Nexus app page. The button confirms you completed the above steps correctly.
 

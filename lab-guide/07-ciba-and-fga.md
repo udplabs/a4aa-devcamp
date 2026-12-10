@@ -1,6 +1,6 @@
 ## Objective *(~15 min)*
 
-![architecture](images/07-architecture.png)
+![architecture](./assets/images/07-architecture.png)
 
 This module closes the last two gaps, both of them add-on controls that sit inside the trust boundary you've already built:
 
@@ -37,7 +37,7 @@ Validate Guardian push is enabled so the in-app approval request can trigger a r
 2. In the left-side section list, look for **Client-Initiated Backchannel Authentication (CIBA)**.
 3. Validate that **Guardian Push** is turned on.
 
-![docagent-ciba-codespace Notification Channels with Guardian Push enabled](images/07-guardian-push-enabled.png)
+![docagent-ciba-codespace Notification Channels with Guardian Push enabled](./assets/images/07-guardian-push-enabled.png)
 
 ### Code Review
 
@@ -334,7 +334,7 @@ Because every check keys off the user's **sub**, the decision is always about th
 > [!NOTE]
 > This part has a **Run Checks** button AND asks a short knowledge-check question about *why* Alice can read the Q3 roadmap and Bob can't. Answer it correctly to unlock the module.
 
-![module-complete](images/07-module-complete.png)
+![module-complete](./assets/images/07-module-complete.png)
 
 
 ---
