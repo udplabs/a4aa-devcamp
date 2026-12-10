@@ -16,7 +16,7 @@ try {
 
 import express from "express";
 import cors from "cors";
-import { processMessage as simulatorProcessMessage } from "./simulator.js";
+import { processMessage } from "./simulator.js";
 import { validateAccessToken, extractUser } from "./middleware/auth.js";
 import {
   initiateCIBA,
@@ -32,9 +32,25 @@ import { startMCPServer, TOOLS as MCP_TOOLS } from "./mcp/server.js";
 import { getLogs } from "./mcp/toolLog.js";
 import { listTuples } from "./fga/client.js";
 import { executeTool } from "./tools/registry.js";
-import { getClientMetadata } from "./mcp/cimd.js";
-import { getManagementToken } from "./platform/auth0Management.js";
-import { runProvision, runDeprovision, deploymentDataToEnvVars } from "./platform/provision.js";
+import {
+  getManagementToken,
+  findAgentByName,
+  findClientByExternalId,
+  getClient,
+  getConnectionByName,
+  listClientGrants,
+} from "./platform/auth0Management.js";
+import {
+  runProvision,
+  runDeprovision,
+  deploymentDataToEnvVars,
+  AGENT_NAME,
+  THIRD_PARTY_AGENT_NAME,
+  MCP_SERVER_SCOPES,
+  THIRD_PARTY_REVIEWED_SCOPES,
+} from "./platform/provision.js";
+import { requestOrigin, originForPort, mcpPort, acmePort, acmeCimdUrl } from "./utils/publicUrl.js";
+import { startAcmeServer } from "./acme/app.js";
 import { fgaSettingsFromEnvOrRecord } from "./platform/fgaProvision.js";
 import path from "path";
 import { fileURLToPath } from "url";
@@ -46,6 +62,7 @@ import { wrongPortFallback } from "./utils/wrongPortPage.js";
 const PROVISIONED_ENV_KEYS = [
   "VITE_AUTH0_CLIENT_ID", "AUTH0_AUDIENCE", "AUTH0_TOOL_AUDIENCE",
   "AUTH0_OBO_CLIENT_ID", "AUTH0_OBO_CLIENT_SECRET",
+  "MCP_SERVER_CLIENT_ID", "MCP_SERVER_CLIENT_SECRET",
   "AUTH0_CIBA_CLIENT_ID", "AUTH0_CIBA_CLIENT_SECRET",
   "AUTH0_MFA_ACTION_ID",
   "VAULT_CONN_CRM", "FGA_STORE_ID", "FGA_MODEL_ID",
@@ -54,7 +71,7 @@ const PROVISIONED_ENV_KEYS = [
 
 // Keys deploymentDataToEnvVars() should ALWAYS produce from a successful
 // /api/setup/provision run. Excludes AUTH0_OBO_CLIENT_ID/SECRET (created
-// manually in Module 01, not by provisioning) and FGA_STORE_ID/FGA_MODEL_ID
+// manually in Module 02, not by provisioning), and FGA_STORE_ID/FGA_MODEL_ID
 // (only written when FGA credentials are configured -- see below).
 // runProvision() wraps every Auth0 API call in safe(), which swallows
 // errors and returns null on failure, so a single failed step silently
@@ -63,6 +80,7 @@ const PROVISIONED_ENV_KEYS = [
 // the demo breaks.
 const REQUIRED_PROVISION_ENV_KEYS = [
   "VITE_AUTH0_CLIENT_ID", "AUTH0_AUDIENCE", "AUTH0_TOOL_AUDIENCE",
+  "MCP_SERVER_CLIENT_ID", "MCP_SERVER_CLIENT_SECRET",
   "AUTH0_CIBA_CLIENT_ID", "AUTH0_CIBA_CLIENT_SECRET",
   "AUTH0_MFA_ACTION_ID", "VAULT_CONN_CRM",
   "DEMO_USER_ALICE_ID", "DEMO_USER_BOB_ID",
@@ -106,18 +124,6 @@ function writeEnv(vars) {
     if (!updated.has(k)) result.push(`${k}=${v}`);
   }
   fs.writeFileSync(envPath, result.join("\n"), "utf-8");
-}
-
-// Use OpenAI LLM when API key is available, otherwise fall back to pattern matching
-const useLLM = !!process.env.OPENAI_API_KEY;
-let processMessage = simulatorProcessMessage;
-
-if (useLLM) {
-  const llm = await import("./llm.js");
-  processMessage = llm.processMessage;
-  console.log("[Server] Using OpenAI LLM for chat responses");
-} else {
-  console.log("[Server] No OPENAI_API_KEY found, using pattern-matching simulator");
 }
 
 const app = express();
@@ -167,21 +173,21 @@ app.post("/api/setup/provision", async (req, res) => {
     });
   }
   try {
-    const reqHost = req.headers["x-forwarded-host"] || req.headers.host;
-    const reqProto = req.headers["x-forwarded-proto"] || req.protocol;
-    const appUrl = req.body?.appUrl || `${reqProto}://${reqHost}`;
-    // Derive the CRM server's public URL from the app URL.
-    // Codespace: replace ANY port in the subdomain with the CRM port.
-    // Local: use localhost on the CRM port directly.
+    const appUrl = req.body?.appUrl || requestOrigin(req);
+    // Derive the other servers' public URLs from the app URL.
+    // Codespace: replace the port in the subdomain. Local: localhost:<port>.
     const crmPort = parseInt(process.env.CRM_PORT || process.env.THIRD_PARTY_API_PORT || "3002");
-    const crmUrl = appUrl.includes(".app.github.dev")
-      ? appUrl.replace(/-\d+(\.app\.github\.dev)/, `-${crmPort}$1`)
-      : `http://localhost:${crmPort}`;
+    const crmUrl = originForPort(appUrl, crmPort);
+    // The MCP server's resource identifier is its own public origin, so
+    // that the `resource` in its PRM, the RFC 8707 `resource` clients
+    // send, and the `aud` it validates are all the same value.
+    const mcpResourceUri = process.env.MCP_RESOURCE_URI || originForPort(appUrl, mcpPort());
     const ctx = await getManagementToken({ domain, client_id: clientId, client_secret: secret });
     const fgaSettings = fgaSettingsFromEnvOrRecord({});
     const deploymentData = await runProvision(ctx, {
       appUrl,
       crmUrl,
+      mcpResourceUri,
       demoName: "codespace",
       fgaSettings,
       oidcClientId: null,
@@ -221,7 +227,7 @@ app.post("/api/setup/deprovision", async (req, res) => {
   }
   try {
     const ctx = await getManagementToken({ domain, client_id: clientId, client_secret: secret });
-    await runDeprovision(ctx);
+    await runDeprovision(ctx, { acmeCimdUrl: acmeCimdUrl(requestOrigin(req)), demoName: "codespace" });
     clearEnvKeys(PROVISIONED_ENV_KEYS);
     res.json({ ok: true });
   } catch (err) {
@@ -239,7 +245,7 @@ app.post("/api/setup/restart", async (req, res) => {
   if (domain && clientId && secret) {
     try {
       const ctx = await getManagementToken({ domain, client_id: clientId, client_secret: secret });
-      await runDeprovision(ctx);
+      await runDeprovision(ctx, { acmeCimdUrl: acmeCimdUrl(requestOrigin(req)), demoName: "codespace" });
     } catch (err) {
       // Best effort — log but don't fail the restart
       console.error("[restart] deprovision failed (continuing):", err.message);
@@ -252,217 +258,300 @@ app.post("/api/setup/restart", async (req, res) => {
   res.json({ ok: true });
 });
 
-// CIMD: client metadata document. The URL of this endpoint IS the
-// agent's client_id — self-referential per the CIMD spec.
-app.get("/.well-known/client-metadata", (req, res) => {
-  res.json(getClientMetadata(req));
-});
-
 // ---- Module verification endpoints ----------------------------------
 // Each endpoint runs the setup checks for a module and returns
 // { checks: [{ id, name, pass, message }] }. Used by the in-app
 // ModuleChecks component so participants never need to run curl.
 
-app.get("/api/verify/module01", async (req, res) => {
-  const mcpPort = process.env.MCP_SERVER_PORT || 3001;
-  const mcpBase = `http://localhost:${mcpPort}`;
-  const checks = [];
-
-  // Derive the public CIMD URL from the incoming request's forwarded host,
-  // swapping the API port for the MCP port. This matches what Auth0 sees
-  // when the participant imports the metadata URL in the Dashboard.
-  const mcpPortStr = String(mcpPort);
-  const reqProto = req.headers["x-forwarded-proto"] || req.protocol || "http";
-  const reqHost  = req.headers["x-forwarded-host"]  || req.headers.host || `localhost:${mcpPort}`;
-  // Replace whatever port is in the host with the MCP port — the x-forwarded-host
-  // carries the browser-facing port (e.g. 5173 for Vite, or 3000 for the API direct),
-  // but the CIMD URL that was registered in Auth0 uses the MCP port.
-  const publicMcpHost = reqHost.includes(".app.github.dev")
-    ? reqHost.replace(/-\d+(\.app\.github\.dev)$/, `-${mcpPortStr}$1`)
-    : reqHost.replace(/:\d+$/, `:${mcpPortStr}`);
-  const publicCimdUrl = `${reqProto}://${publicMcpHost}/.well-known/client-metadata`;
-
-  // 1. CIMD metadata document (verify endpoint is responding locally)
-  let cimdUrl = publicCimdUrl;
-  try {
-    const r = await fetch(`${mcpBase}/.well-known/client-metadata`);
-    const body = await r.json();
-    const isUrl = typeof body.client_id === "string" && body.client_id.startsWith("http");
-    checks.push({ id: "cimd", name: "CIMD identity document reachable", pass: isUrl,
-      message: isUrl ? `client_id: ${publicCimdUrl}` : "client_id is not a URL — is port 3001 public?" });
-    if (!isUrl) cimdUrl = null;
-  } catch (e) {
-    checks.push({ id: "cimd", name: "CIMD identity document reachable", pass: false, message: e.message });
-    cimdUrl = null;
-  }
-
-  // 1b. Verify Auth0 has a client registered with the public CIMD URL as its client_id
+// Shared helper for the module verify endpoints below.
+async function mgmtCtxFromEnv() {
   const domain = process.env.AUTH0_DOMAIN;
   const mgmtId = process.env.AUTH0_MGMT_CLIENT_ID;
   const mgmtSecret = process.env.AUTH0_MGMT_CLIENT_SECRET;
-  if (cimdUrl && domain && mgmtId && mgmtSecret) {
-    try {
-      const { getManagementToken } = await import("./platform/auth0Management.js");
-      const { token } = await getManagementToken({ domain, clientId: mgmtId, clientSecret: mgmtSecret });
-      const mgmtUrl = `https://${domain}/api/v2/clients?external_client_id=${encodeURIComponent(cimdUrl)}&fields=client_id,name&include_fields=true`;
-      const clientsR = await fetch(mgmtUrl,
-        { headers: { Authorization: `Bearer ${token}`, "Content-Type": "application/json" } }
-      );
-      const clients = await clientsR.json();
-      console.log(`[verify/module01] CIMD lookup url=${mgmtUrl}`);
-      console.log(`[verify/module01] CIMD lookup status=${clientsR.status} body=${JSON.stringify(clients)}`);
-      const found = Array.isArray(clients) && clients.length > 0 ? clients[0] : null;
-      checks.push({ id: "cimd_registered", name: "CIMD client registered in Auth0", pass: !!found,
-        message: found
-          ? `Found: ${found.name} (${cimdUrl})`
-          : `No Auth0 client with client_id = ${cimdUrl} — import the metadata URL in the Dashboard` });
-    } catch (e) {
-      checks.push({ id: "cimd_registered", name: "CIMD client registered in Auth0", pass: false, message: e.message });
-    }
-  } else if (cimdUrl) {
-    checks.push({ id: "cimd_registered", name: "CIMD client registered in Auth0", pass: false,
-      message: "AUTH0_MGMT_CLIENT_ID or AUTH0_MGMT_CLIENT_SECRET not set — cannot verify" });
-  }
+  if (!domain || !mgmtId || !mgmtSecret) return null;
+  return getManagementToken({ domain, clientId: mgmtId, clientSecret: mgmtSecret });
+}
 
-  // 2. Protected Resource Metadata
-  try {
-    const r = await fetch(`${mcpBase}/.well-known/oauth-protected-resource`);
-    const body = await r.json();
-    const ok = !!(body.resource && body.authorization_servers && body.scopes_supported);
-    checks.push({ id: "prm", name: "Protected Resource Metadata (RFC 9728)", pass: ok,
-      message: ok ? "resource, authorization_servers, scopes_supported present" : "missing required fields" });
-  } catch (e) {
-    checks.push({ id: "prm", name: "Protected Resource Metadata (RFC 9728)", pass: false, message: e.message });
-  }
+async function mgmtGet(ctx, path) {
+  const r = await fetch(`https://${ctx.domain}/api/v2${path}`, {
+    headers: { Authorization: `Bearer ${ctx.token}` },
+  });
+  if (!r.ok) throw new Error(`GET ${path} -> ${r.status} ${await r.text()}`);
+  return r.json();
+}
 
-  // 3. Authorization Server Metadata
-  try {
-    const r = await fetch(`${mcpBase}/.well-known/oauth-authorization-server`);
-    const body = await r.json();
-    const hasTokenExchange = body.grant_types_supported?.includes("urn:ietf:params:oauth:grant-type:token-exchange");
-    checks.push({ id: "as_meta", name: "Authorization Server Metadata (RFC 8414)", pass: !!(body.issuer && hasTokenExchange),
-      message: body.issuer ? "issuer and token-exchange grant present" : "missing issuer or token-exchange grant" });
-  } catch (e) {
-    checks.push({ id: "as_meta", name: "Authorization Server Metadata (RFC 8414)", pass: false, message: e.message });
-  }
-
-  // 4. MCP tools returns 401 without bearer
-  try {
-    const r = await fetch(`${mcpBase}/mcp/tools`);
-    checks.push({ id: "mcp_401", name: "MCP server requires bearer token", pass: r.status === 401,
-      message: r.status === 401 ? "401 Unauthorized (correct)" : `Expected 401, got ${r.status}` });
-  } catch (e) {
-    checks.push({ id: "mcp_401", name: "MCP server requires bearer token", pass: false, message: e.message });
-  }
-
-  // 5. OBO toggle + user-delegated grant
-  const oboId = process.env.AUTH0_OBO_CLIENT_ID;
-  const oboSecret = process.env.AUTH0_OBO_CLIENT_SECRET;
-  // OBO grant is now on the backend/tool API (fine-grained per-tool scopes).
-  // The MCP server audience is the user login audience; the tool audience
-  // is the OBO target that docagent-mcp-obo exchanges into.
-  const mcpAudience = process.env.AUTH0_TOOL_AUDIENCE || "https://devcamp-docagent-api";
-  if (domain && oboId && oboSecret) {
-    try {
-      // 5a. OBO toggle — test exchange returns access_denied (bad token), not unauthorized_client (toggle off)
-      const r = await fetch(`https://${domain}/oauth/token`, {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({
-          grant_type: "urn:ietf:params:oauth:grant-type:token-exchange",
-          subject_token: "test",
-          subject_token_type: "urn:ietf:params:oauth:token-type:access_token",
-          requested_token_type: "urn:ietf:params:oauth:token-type:access_token",
-          audience: mcpAudience,
-          client_id: oboId,
-          client_secret: oboSecret,
-        }),
-      });
-      const body = await r.json();
-      const toggled = body.error !== "unauthorized_client";
-      checks.push({ id: "obo_toggle", name: "On-Behalf-Of Token Exchange enabled", pass: toggled,
-        message: toggled ? `OBO toggle is on (${body.error || "ok"})` : "unauthorized_client — enable OBO toggle on docagent-mcp-obo" });
-
-      // 5b. User-delegated grant — client must have subject_type: "user" grant against the Backend API (the OBO exchange target)
-      if (toggled && domain && mgmtId && mgmtSecret) {
-        try {
-          const { getManagementToken } = await import("./platform/auth0Management.js");
-          const { token: mgmtToken } = await getManagementToken({ domain, clientId: mgmtId, clientSecret: mgmtSecret });
-          const grantsR = await fetch(
-            `https://${domain}/api/v2/client-grants?client_id=${oboId}&audience=${encodeURIComponent(mcpAudience)}`,
-            { headers: { Authorization: `Bearer ${mgmtToken}` } }
-          );
-          const grants = await grantsR.json();
-          const userGrant = Array.isArray(grants) && grants.find((g) => g.subject_type === "user");
-          const grantScopes = userGrant?.scope || [];
-          const required = ["mcp:docs:search", "mcp:docs:read", "mcp:crm:log", "mcp:docs:share"];
-          const missing = required.filter((s) => !grantScopes.includes(s));
-          const allScopesGranted = userGrant?.allow_all_scopes === true;
-          // Pass if grant found with scopes, allow_all_scopes, or if API returned empty
-          // (management client may lack read:client_grants — the OBO toggle check covers auth).
-          const noData = !Array.isArray(grants) || grants.length === 0;
-          const pass = noData || !!userGrant && (missing.length === 0 || allScopesGranted);
-          checks.push({
-            id: "obo_user_grant",
-            name: "User-delegated grant on docagent-mcp-obo",
-            pass,
-            message: noData
-              ? "User-delegated access not verifiable (add read:client_grants to management client) — ensure Nexus Backend API → docagent-mcp-obo → User-Delegated Access is enabled"
-              : !userGrant
-                ? "Missing user-delegated grant — in Nexus Backend API → Applications → docagent-mcp-obo, enable user-delegated access for all mcp:* scopes"
-                : `User-delegated access grant exists${allScopesGranted ? " (all permissions)" : ` (${grantScopes.join(", ")})`}`,
-          });
-        } catch (e) {
-          checks.push({ id: "obo_user_grant", name: "User-delegated grant on docagent-mcp-obo", pass: false, message: e.message });
-        }
-      }
-    } catch (e) {
-      checks.push({ id: "obo_toggle", name: "On-Behalf-Of Token Exchange enabled", pass: false, message: e.message });
-    }
-  } else {
-    checks.push({ id: "obo_toggle", name: "On-Behalf-Of Token Exchange enabled", pass: false,
-      message: "AUTH0_OBO_CLIENT_ID or AUTH0_OBO_CLIENT_SECRET not set in .env" });
-  }
-
+// Module 01 (lab guide 01-prerequisites): confirms provisioning populated .env.
+app.get("/api/verify/module01", async (req, res) => {
+  const REQUIRED_ENV_VARS = [
+    "VITE_AUTH0_CLIENT_ID",
+    "AUTH0_AUDIENCE",
+    "AUTH0_TOOL_AUDIENCE",
+    "MCP_SERVER_CLIENT_ID",
+    "MCP_SERVER_CLIENT_SECRET",
+    "AUTH0_CIBA_CLIENT_ID",
+    "AUTH0_CIBA_CLIENT_SECRET",
+    "VAULT_CONN_CRM",
+    "AUTH0_MFA_ACTION_ID",
+    "DEMO_USER_ALICE_ID",
+    "DEMO_USER_BOB_ID",
+  ];
+  const checks = REQUIRED_ENV_VARS.map((name) => {
+    const present = !!process.env[name];
+    return {
+      id: name.toLowerCase(),
+      name: `${name} is set`,
+      pass: present,
+      message: present ? `${name} is set` : `${name} is not set — re-run Provision Resources`,
+    };
+  });
   res.json({ module: "01", checks, allPassed: checks.every((c) => c.pass) });
 });
 
+// Module 02 (lab guide 02-first-party-agent-setup): Agent as Principal + OBO client.
 app.get("/api/verify/module02", async (req, res) => {
+  const mcpBase = `http://localhost:${mcpPort()}`;
   const checks = [];
   const domain = process.env.AUTH0_DOMAIN;
-  const clientId = process.env.AUTH0_MGMT_CLIENT_ID;
-  const secret = process.env.AUTH0_MGMT_CLIENT_SECRET;
+  const oboClientId = process.env.AUTH0_OBO_CLIENT_ID;
+  const mcpResource = (process.env.AUTH0_TOOL_AUDIENCE || "").replace(/\/$/, "");
+  const agentApi = process.env.AUTH0_AUDIENCE || "";
 
-  if (!domain || !clientId || !secret) {
-    checks.push({ id: "mfa_customization", name: "MFA customization via Actions enabled", pass: false,
-      message: "Management credentials not set" });
-    return res.json({ module: "02", checks, allPassed: false });
+  let ctx = null;
+  try {
+    ctx = await mgmtCtxFromEnv();
+  } catch (e) {
+    checks.push({ id: "mgmt", name: "Management API access", pass: false, message: e.message });
   }
 
-  try {
-    const { getManagementToken } = await import("./platform/auth0Management.js");
-    const ctx = await getManagementToken({ domain, client_id: clientId, client_secret: secret });
-    const settings = await fetch(`https://${ctx.domain}/api/v2/tenants/settings`, {
-      headers: { Authorization: `Bearer ${ctx.token}` },
-    });
-    const data = await settings.json();
-    const enabled = !!data.customize_mfa_in_postlogin_action;
-    checks.push({
-      id: "mfa_customization",
-      name: "MFA customization via Actions enabled",
-      pass: enabled,
-      message: enabled
-        ? "customize_mfa_in_postlogin_action is enabled"
-        : "Not enabled — re-provision or go to Security → Multifactor Auth → Additional Settings → enable Customize MFA Factors using Actions",
-    });
-  } catch (e) {
-    checks.push({ id: "mfa_customization", name: "MFA customization via Actions enabled", pass: false, message: e.message });
+  if (ctx) {
+    // 1. Part A: Agent as Principal record exists.
+    let agent = null;
+    try {
+      agent = await findAgentByName(ctx, AGENT_NAME);
+      checks.push({ id: "agent_exists", name: "Agent record created", pass: !!agent,
+        message: agent
+          ? `Agent ${agent.agent_id} ("${AGENT_NAME}")`
+          : `No agent named "${AGENT_NAME}" found — create it under Dashboard → Agents` });
+    } catch (e) {
+      checks.push({ id: "agent_exists", name: "Agent record created", pass: false, message: e.message });
+    }
+
+    // 2. Part B Step 1: the OBO client is a Custom API client linked to the
+    // Nexus Agent API. Auth0 only lets Custom API clients (app_type
+    // resource_server) run the On-Behalf-Of exchange, and only on tokens
+    // issued for the API they're linked to.
+    if (oboClientId) {
+      try {
+        const c = await mgmtGet(ctx, `/clients/${oboClientId}?fields=app_type,resource_server_identifier,name&include_fields=true`);
+        const ok = c?.app_type === "resource_server" &&
+          (c?.resource_server_identifier || "").replace(/\/$/, "") === agentApi.replace(/\/$/, "");
+        checks.push({ id: "obo_custom_api_client", name: "OBO client is a Custom API client linked to the Nexus Agent API", pass: ok,
+          message: ok
+            ? `${c.name}: app_type=resource_server, linked to ${c.resource_server_identifier}`
+            : `${c?.name || oboClientId} has app_type=${c?.app_type}, resource_server_identifier=${c?.resource_server_identifier || "(none)"} — recreate it from APIs → Nexus Agent API → Add Application` });
+      } catch (e) {
+        checks.push({ id: "obo_custom_api_client", name: "OBO client is a Custom API client linked to the Nexus Agent API", pass: false, message: e.message });
+      }
+    } else {
+      checks.push({ id: "obo_custom_api_client", name: "OBO client is a Custom API client linked to the Nexus Agent API", pass: false,
+        message: "AUTH0_OBO_CLIENT_ID is not set — complete Part B Step 1 first" });
+    }
+
+    // 3. Part B Step 2: OBO toggle — a test exchange with a bogus token
+    // returns access_denied/invalid_grant (toggle on), not unauthorized_client.
+    const oboSecret = process.env.AUTH0_OBO_CLIENT_SECRET;
+    if (domain && oboClientId && oboSecret) {
+      try {
+        const r = await fetch(`https://${domain}/oauth/token`, {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({
+            grant_type: "urn:ietf:params:oauth:grant-type:token-exchange",
+            subject_token: "test",
+            subject_token_type: "urn:ietf:params:oauth:token-type:access_token",
+            requested_token_type: "urn:ietf:params:oauth:token-type:access_token",
+            audience: mcpResource,
+            client_id: oboClientId,
+            client_secret: oboSecret,
+          }),
+        });
+        const body = await r.json();
+        const toggled = body.error !== "unauthorized_client";
+        checks.push({ id: "obo_toggle", name: "On-Behalf-Of Token Exchange enabled", pass: toggled,
+          message: toggled ? `OBO toggle is on (${body.error || "ok"})` : "unauthorized_client — enable On-Behalf-Of Token Exchange on nexus-agent-obo" });
+      } catch (e) {
+        checks.push({ id: "obo_toggle", name: "On-Behalf-Of Token Exchange enabled", pass: false, message: e.message });
+      }
+    } else {
+      checks.push({ id: "obo_toggle", name: "On-Behalf-Of Token Exchange enabled", pass: false,
+        message: "AUTH0_OBO_CLIENT_ID or AUTH0_OBO_CLIENT_SECRET not set in .env" });
+    }
+
+    // 4. Part B Step 3: the OBO client is linked to the agent record.
+    if (!agent) {
+      checks.push({ id: "agent_linked", name: "OBO client linked to agent record", pass: false,
+        message: `No agent named "${AGENT_NAME}" found — complete Part A first` });
+    } else if (!oboClientId) {
+      checks.push({ id: "agent_linked", name: "OBO client linked to agent record", pass: false,
+        message: "AUTH0_OBO_CLIENT_ID is not set — complete Part B Step 1 first" });
+    } else {
+      try {
+        const client = await mgmtGet(ctx, `/clients/${oboClientId}?fields=agent_id&include_fields=true`);
+        const linked = client?.agent_id === agent.agent_id;
+        checks.push({ id: "agent_linked", name: "OBO client linked to agent record", pass: linked,
+          message: linked
+            ? `Agent ${agent.agent_id} ("${AGENT_NAME}") linked to nexus-agent-obo`
+            : `Agent ${agent.agent_id} exists but nexus-agent-obo is not linked to it — open the agent's Applications tab and add it` });
+      } catch (e) {
+        checks.push({ id: "agent_linked", name: "OBO client linked to agent record", pass: false, message: e.message });
+      }
+    }
+
+  } else if (!checks.length) {
+    checks.push({ id: "mgmt", name: "Management API access", pass: false,
+      message: "AUTH0_MGMT_CLIENT_ID or AUTH0_MGMT_CLIENT_SECRET not set — cannot verify" });
   }
 
   res.json({ module: "02", checks, allPassed: checks.every((c) => c.pass) });
 });
 
+// Module 03 (lab guide 03): third-party agent via CIMD.
 app.get("/api/verify/module03", async (req, res) => {
+  const checks = [];
+  const mcpResource = (process.env.AUTH0_TOOL_AUDIENCE || "").replace(/\/$/, "");
+  const acmeBase = `http://localhost:${acmePort()}`;
+  const cimdUrl = acmeCimdUrl(requestOrigin(req));
+  const cimdHost = (() => { try { return new URL(cimdUrl); } catch { return null; } })();
+
+  // 1. Acme publishes a CIMD document Auth0 can import: HTTPS, not
+  // localhost, ≤ 120 bytes, and client_id exactly equal to its own URL.
+  try {
+    const r = await fetch(`${acmeBase}/.well-known/client-metadata`, {
+      headers: cimdHost ? { "x-forwarded-host": cimdHost.host, "x-forwarded-proto": cimdHost.protocol.replace(":", "") } : {},
+    });
+    const body = await r.json();
+    const problems = [];
+    if (body.client_id !== cimdUrl) problems.push(`client_id ${body.client_id} ≠ ${cimdUrl}`);
+    if (!cimdUrl.startsWith("https://")) problems.push("CIMD URL must be HTTPS");
+    if (/^https?:\/\/(localhost|127\.0\.0\.1|\[::1\])/.test(cimdUrl)) problems.push("Auth0 rejects localhost CIMD URLs — run in Codespaces or set ACME_CIMD_URL");
+    if (Buffer.byteLength(cimdUrl) > 120) problems.push("CIMD URL is longer than 120 bytes");
+    if (!body.client_name) problems.push("client_name missing");
+    if (!body.redirect_uris?.length) problems.push("redirect_uris missing");
+    if (body.token_endpoint_auth_method !== "none") problems.push("token_endpoint_auth_method should be none (public client + PKCE)");
+    checks.push({ id: "cimd_discoverable", name: "Acme publishes an importable CIMD document", pass: problems.length === 0,
+      message: problems.length === 0 ? `${cimdUrl} ("${body.client_name}")` : problems.join("; ") });
+  } catch (e) {
+    checks.push({ id: "cimd_discoverable", name: "Acme publishes an importable CIMD document", pass: false,
+      message: `Could not reach Acme at ${acmeBase} (${e.message})` });
+  }
+
+  let ctx = null;
+  try {
+    ctx = await mgmtCtxFromEnv();
+  } catch (e) {
+    checks.push({ id: "mgmt", name: "Management API access", pass: false, message: e.message });
+  }
+  if (!ctx) {
+    if (!checks.some((c) => c.id === "mgmt")) {
+      checks.push({ id: "mgmt", name: "Management API access", pass: false,
+        message: "AUTH0_MGMT_CLIENT_ID or AUTH0_MGMT_CLIENT_SECRET not set — cannot verify" });
+    }
+    return res.json({ module: "03", checks, allPassed: false });
+  }
+
+  // 2. Tenant: CIMD registration on, login connection at domain level.
+  try {
+    const t = await mgmtGet(ctx, "/tenants/settings");
+    const on = t.client_id_metadata_document_supported === true;
+    checks.push({ id: "cimd_tenant_setting", name: "Client ID Metadata Document Registration enabled", pass: on,
+      message: on ? "client_id_metadata_document_supported = true"
+        : "Dashboard → Settings → Advanced → enable Client ID Metadata Document Registration (Early Access)" });
+  } catch (e) {
+    checks.push({ id: "cimd_tenant_setting", name: "Client ID Metadata Document Registration enabled", pass: false, message: e.message });
+  }
+  try {
+    const conn = await getConnectionByName(ctx, "Username-Password-Authentication");
+    const ok = conn?.is_domain_connection === true;
+    checks.push({ id: "domain_connection", name: "Login connection promoted to domain level", pass: ok,
+      message: ok ? "Username-Password-Authentication is a domain-level connection"
+        : "Authentication → Database → Username-Password-Authentication → Settings → enable Promote Connection to Domain Level" });
+  } catch (e) {
+    checks.push({ id: "domain_connection", name: "Login connection promoted to domain level", pass: false, message: e.message });
+  }
+
+  // 3. The admin imported Acme's CIMD (client_id = CIMD URL, third-party).
+  let acme = null;
+  try {
+    acme = await findClientByExternalId(ctx, cimdUrl);
+    const ok = !!acme && acme.is_first_party === false && acme.token_endpoint_auth_method === "none";
+    checks.push({ id: "cimd_registered", name: "Acme registered from its CIMD URL as a third-party client", pass: ok,
+      message: !acme
+        ? `No client with external_client_id ${cimdUrl} — Applications → Create Application → Import from URL`
+        : ok
+          ? `${acme.name} (${acme.client_id}) — is_first_party=false, token_endpoint_auth_method=none`
+          : `${acme.name}: is_first_party=${acme.is_first_party}, token_endpoint_auth_method=${acme.token_endpoint_auth_method}` });
+  } catch (e) {
+    checks.push({ id: "cimd_registered", name: "Acme registered from its CIMD URL as a third-party client", pass: false, message: e.message });
+  }
+
+  // 4. Agent as Principal: THIRD_PARTY_AGENT_NAME linked to Acme's client.
+  try {
+    const agent = await findAgentByName(ctx, THIRD_PARTY_AGENT_NAME);
+    if (!agent) {
+      checks.push({ id: "thirdparty_agent_registered", name: "Third-party agent registered and linked to Acme's client", pass: false,
+        message: `No agent named "${THIRD_PARTY_AGENT_NAME}" found — create it under Dashboard → Agents` });
+    } else if (!acme) {
+      checks.push({ id: "thirdparty_agent_registered", name: "Third-party agent registered and linked to Acme's client", pass: false,
+        message: `Found agent ${agent.agent_id}, but Acme's CIMD client isn't registered yet` });
+    } else {
+      const client = await getClient(ctx, acme.client_id, ["agent_id"]);
+      const linked = client?.agent_id === agent.agent_id;
+      checks.push({ id: "thirdparty_agent_registered", name: "Third-party agent registered and linked to Acme's client", pass: linked,
+        message: linked
+          ? `Agent ${agent.agent_id} ("${THIRD_PARTY_AGENT_NAME}") linked to ${acme.name}`
+          : `Agent ${agent.agent_id} exists but Acme's client is not linked to it — open the agent's Applications tab and add it` });
+    }
+  } catch (e) {
+    checks.push({ id: "thirdparty_agent_registered", name: "Third-party agent registered and linked to Acme's client", pass: false, message: e.message });
+  }
+
+  res.json({ module: "03", checks, allPassed: checks.every((c) => c.pass) });
+});
+
+// Module 05 (lab guide 05-every-agent-action-has-an-owner): Acme's consent
+// flow attaches to the same employee session, holding a token whose
+// client_id is its CIMD URL and whose aud is the MCP server.
+app.get("/api/verify/module05", async (req, res) => {
+  const checks = [];
+  const acmeBase = `http://localhost:${acmePort()}`;
+  const acmePublicBase = originForPort(requestOrigin(req), acmePort());
+  const cimdUrl = acmeCimdUrl(requestOrigin(req));
+  const mcpResource = (process.env.AUTH0_TOOL_AUDIENCE || "").replace(/\/$/, "");
+
+  try {
+    const r = await fetch(`${acmeBase}/status`);
+    const data = await r.json();
+    const aud = Array.isArray(data.aud) ? data.aud : [data.aud];
+    const ok = !!data.connected && data.client_id === cimdUrl && aud.map((a) => (a || "").replace(/\/$/, "")).includes(mcpResource);
+    checks.push({
+      id: "acme_consent",
+      name: "Acme completed its consent flow and holds a token for the MCP server",
+      pass: ok,
+      message: !data.connected
+        ? `Acme is not connected — open ${acmePublicBase}/login in a new tab and sign in as alice@docagent.demo`
+        : ok
+          ? `client_id=${data.client_id}, aud=${JSON.stringify(data.aud)}`
+          : `client_id=${data.client_id || "(none)"}, aud=${JSON.stringify(data.aud)} — expected client_id=${cimdUrl}, aud including ${mcpResource}`,
+    });
+  } catch (e) {
+    checks.push({ id: "acme_consent", name: "Acme completed its consent flow and holds a token for the MCP server", pass: false,
+      message: `Could not reach Acme at ${acmeBase} (${e.message})` });
+  }
+
+  res.json({ module: "05", checks, allPassed: checks.every((c) => c.pass) });
+});
+
+app.get("/api/verify/module06", async (req, res) => {
   const checks = [];
   const domain = process.env.AUTH0_DOMAIN;
   const clientId = process.env.AUTH0_MGMT_CLIENT_ID;
@@ -474,7 +563,7 @@ app.get("/api/verify/module03", async (req, res) => {
   if (!domain || !clientId || !secret || !crmConn) {
     checks.push({ id: "token_vault", name: "Token Vault enabled on CRM connection", pass: false,
       message: "Management credentials or CRM connection name not set" });
-    return res.json({ module: "03", checks, allPassed: false });
+    return res.json({ module: "06", checks, allPassed: false });
   }
 
   try {
@@ -499,7 +588,37 @@ app.get("/api/verify/module03", async (req, res) => {
         : "Open crm-codespace in Auth0 Dashboard → Settings → Purpose → select 'Authentication and Connected Accounts for Token Vault'",
     });
 
-    // Check 2: docagent-mcp-obo client has the Token Vault grant type.
+    // Check 2a: the MCP server's own Custom API client (provisioned) has the
+    // Token Vault grant. It exchanges the token every tool call arrives
+    // with, whichever agent sent it.
+    const mcpServerClientId = process.env.MCP_SERVER_CLIENT_ID;
+    if (!mcpServerClientId) {
+      checks.push({
+        id: "token_vault_grant_mcp_server",
+        name: "Token Vault grant on the MCP server's Custom API client",
+        pass: false,
+        message: "MCP_SERVER_CLIENT_ID not set — re-run Provision Resources",
+      });
+    } else {
+      const msR = await fetch(`https://${ctx.domain}/api/v2/clients/${mcpServerClientId}?fields=grant_types,name`, {
+        headers: { Authorization: `Bearer ${ctx.token}` },
+      });
+      const msData = await msR.json();
+      const msHasVault = (msData?.grant_types || []).includes(
+        "urn:auth0:params:oauth:grant-type:token-exchange:federated-connection-access-token"
+      );
+      checks.push({
+        id: "token_vault_grant_mcp_server",
+        name: "Token Vault grant on the MCP server's Custom API client",
+        pass: msHasVault,
+        message: msHasVault
+          ? `Token Vault grant type is active on ${msData.name}`
+          : `Open ${msData?.name || "nexus-mcp-server-codespace"} in Auth0 Dashboard → Advanced Settings → Grant Types → check Token Vault`,
+      });
+    }
+
+    // Check 2b: nexus-agent-obo client has the Token Vault grant type.
+    // Used by the Nexus backend's own Connected Accounts status check.
     if (oboClientId) {
       const clientR = await fetch(`https://${ctx.domain}/api/v2/clients/${oboClientId}?fields=grant_types,name`, {
         headers: { Authorization: `Bearer ${ctx.token}` },
@@ -511,11 +630,11 @@ app.get("/api/verify/module03", async (req, res) => {
       );
       checks.push({
         id: "token_vault_grant",
-        name: "Token Vault grant enabled on docagent-mcp-obo",
+        name: "Token Vault grant enabled on nexus-agent-obo",
         pass: hasVaultGrant,
         message: hasVaultGrant
           ? "Token Vault grant type is active"
-          : "Open docagent-mcp-obo in Auth0 Dashboard → Advanced Settings → Grant Types → check Token Vault",
+          : "Open nexus-agent-obo in Auth0 Dashboard → Advanced Settings → Grant Types → check Token Vault",
       });
     }
 
@@ -550,10 +669,10 @@ app.get("/api/verify/module03", async (req, res) => {
     checks.push({ id: "token_vault_connection", name: "Token Vault enabled on CRM connection", pass: false, message: e.message });
   }
 
-  res.json({ module: "03", checks, allPassed: checks.every((c) => c.pass) });
+  res.json({ module: "06", checks, allPassed: checks.every((c) => c.pass) });
 });
 
-app.get("/api/verify/module04", async (req, res) => {
+app.get("/api/verify/module07", async (req, res) => {
   const checks = [];
   const domain = process.env.AUTH0_DOMAIN;
   const clientId = process.env.AUTH0_MGMT_CLIENT_ID;
@@ -563,7 +682,7 @@ app.get("/api/verify/module04", async (req, res) => {
   if (!domain || !clientId || !secret || !cibaClientId) {
     checks.push({ id: "ciba_client", name: "CIBA grant on docagent-ciba application", pass: false,
       message: !cibaClientId ? "AUTH0_CIBA_CLIENT_ID not set — re-provision resources" : "Management credentials not set" });
-    return res.json({ module: "04", checks, allPassed: false });
+    return res.json({ module: "07", checks, allPassed: false });
   }
 
   try {
@@ -634,6 +753,95 @@ app.get("/api/verify/module04", async (req, res) => {
     checks.push({ id: "ciba_client", name: "CIBA grant on docagent-ciba application", pass: false, message: e.message });
   }
 
+  res.json({ module: "07", checks, allPassed: checks.every((c) => c.pass) });
+});
+
+// Module 04 (lab guide 04-auth-for-mcp): grant nexus-agent-obo and Acme's
+// agent their respective scopes on the Nexus MCP Server resource server.
+app.get("/api/verify/module04", async (req, res) => {
+  const checks = [];
+  const domain = process.env.AUTH0_DOMAIN;
+  const clientId = process.env.AUTH0_MGMT_CLIENT_ID;
+  const secret = process.env.AUTH0_MGMT_CLIENT_SECRET;
+  const oboClientId = process.env.AUTH0_OBO_CLIENT_ID;
+  const mcpResource = (process.env.AUTH0_TOOL_AUDIENCE || "").replace(/\/$/, "");
+  const cimdUrl = acmeCimdUrl(requestOrigin(req));
+
+  if (!domain || !clientId || !secret) {
+    checks.push({ id: "mgmt", name: "Management API access", pass: false,
+      message: "AUTH0_MGMT_CLIENT_ID or AUTH0_MGMT_CLIENT_SECRET not set — cannot verify" });
+    return res.json({ module: "04", checks, allPassed: false });
+  }
+
+  let ctx = null;
+  try {
+    ctx = await mgmtCtxFromEnv();
+  } catch (e) {
+    checks.push({ id: "mgmt", name: "Management API access", pass: false, message: e.message });
+  }
+  if (!ctx) {
+    if (!checks.some((c) => c.id === "mgmt")) {
+      checks.push({ id: "mgmt", name: "Management API access", pass: false,
+        message: "AUTH0_MGMT_CLIENT_ID or AUTH0_MGMT_CLIENT_SECRET not set — cannot verify" });
+    }
+    return res.json({ module: "04", checks, allPassed: false });
+  }
+
+  // 1. nexus-agent-obo has a user-delegated client grant on the Nexus MCP
+  // Server carrying all four tool scopes.
+  if (!oboClientId || !mcpResource) {
+    checks.push({ id: "obo_mcp_grant", name: "nexus-agent-obo granted access to the Nexus MCP Server", pass: false,
+      message: "AUTH0_OBO_CLIENT_ID or AUTH0_TOOL_AUDIENCE not set — complete Module 02 first" });
+  } else {
+    try {
+      const grants = await listClientGrants(ctx, oboClientId, mcpResource);
+      const grant = grants.find((g) => g.audience === mcpResource);
+      const grantedScopes = grant?.scope || [];
+      const missing = MCP_SERVER_SCOPES.filter((s) => !grantedScopes.includes(s));
+      checks.push({ id: "obo_mcp_grant", name: "nexus-agent-obo granted access to the Nexus MCP Server", pass: missing.length === 0,
+        message: missing.length === 0
+          ? `nexus-agent-obo has all tool scopes: ${grantedScopes.join(", ")}`
+          : !grant
+            ? "No grant found — Applications → APIs → Nexus MCP Server → Application Access → nexus-agent-obo → Edit → grant all mcp:* scopes"
+            : `Missing scopes: ${missing.join(", ")} — Applications → APIs → Nexus MCP Server → Application Access → nexus-agent-obo → Edit → grant the missing scopes` });
+    } catch (e) {
+      checks.push({ id: "obo_mcp_grant", name: "nexus-agent-obo granted access to the Nexus MCP Server", pass: false, message: e.message });
+    }
+  }
+
+  // 2. Acme's CIMD client has a reviewed, smaller user-delegated grant on
+  // the Nexus MCP Server: exactly mcp:docs:search and mcp:docs:read, and
+  // explicitly not mcp:docs:share or mcp:crm:log.
+  if (!mcpResource) {
+    checks.push({ id: "acme_mcp_grant", name: "Acme granted a reviewed, smaller scope set", pass: false,
+      message: "AUTH0_TOOL_AUDIENCE not set" });
+  } else {
+    try {
+      const acme = await findClientByExternalId(ctx, cimdUrl);
+      if (!acme) {
+        checks.push({ id: "acme_mcp_grant", name: "Acme granted a reviewed, smaller scope set", pass: false,
+          message: "Acme's CIMD client isn't registered yet — complete Module 03 first" });
+      } else {
+        const grants = await listClientGrants(ctx, acme.client_id, mcpResource);
+        const grant = grants.find((g) => g.audience === mcpResource);
+        const grantedScopes = grant?.scope || [];
+        const hasReviewed = THIRD_PARTY_REVIEWED_SCOPES.every((s) => grantedScopes.includes(s));
+        const overGranted = grantedScopes.filter((s) => !THIRD_PARTY_REVIEWED_SCOPES.includes(s));
+        const ok = hasReviewed && overGranted.length === 0;
+        checks.push({ id: "acme_mcp_grant", name: "Acme granted a reviewed, smaller scope set", pass: ok,
+          message: ok
+            ? `${acme.name} granted exactly: ${grantedScopes.join(", ")}`
+            : !grant
+              ? `No grant found for ${acme.name} — Applications → APIs → Nexus MCP Server → Application Access → Acme Partner Agent → Edit → grant only mcp:docs:search and mcp:docs:read`
+              : overGranted.length > 0
+                ? `${acme.name} is over-granted: ${overGranted.join(", ")} — remove scopes beyond mcp:docs:search / mcp:docs:read`
+                : `${acme.name} is missing: ${THIRD_PARTY_REVIEWED_SCOPES.filter((s) => !grantedScopes.includes(s)).join(", ")}` });
+      }
+    } catch (e) {
+      checks.push({ id: "acme_mcp_grant", name: "Acme granted a reviewed, smaller scope set", pass: false, message: e.message });
+    }
+  }
+
   res.json({ module: "04", checks, allPassed: checks.every((c) => c.pass) });
 });
 
@@ -649,10 +857,15 @@ app.get("/api/config", (req, res) => {
   res.json({
     domain: tenant?.domain || process.env.AUTH0_DOMAIN || "",
     clientId: tenant?.clientId || process.env.VITE_AUTH0_CLIENT_ID || "",
-    audience: tenant?.backendAudience || process.env.AUTH0_AUDIENCE || "",
+    audience: tenant?.agentAudience || process.env.AUTH0_AUDIENCE || "",
     // Connection name for the SDK's connectAccountWithRedirect() call
-    // (VaultStatus.jsx) -- tenant-specific, derived at provisioning time.
-    crmConnection: tenant?.deploymentData?.vault_connections?.crm || "",
+    // (VaultStatus.jsx) -- crmConnection is derived at provisioning time.
+    crmConnection: tenant?.deploymentData?.vault_connections?.crm || process.env.VAULT_CONN_CRM || "",
+    // Acme runs as its own process on its own port (see find-port.js);
+    // in Codespaces that port has its own forwarded origin, so the
+    // backend reports the full URL rather than just the port.
+    acmePort: acmePort(),
+    acmeUrl: originForPort(requestOrigin(req), acmePort()),
   });
 });
 
@@ -737,7 +950,8 @@ function connectedAccountsToken(req) {
 
 app.post("/api/vault/disconnect", validateAccessToken, async (req, res) => {
   const tenant = req.tenant;
-  const connection = tenant?.deploymentData?.vault_connections?.crm;
+  const provider = req.body?.provider || "crm";
+  const connection = tenant?.deploymentData?.vault_connections?.[provider];
   const token = connectedAccountsToken(req);
   if (!token) {
     return res.status(400).json({ error: "Missing X-Connected-Accounts-Token header." });
@@ -755,7 +969,7 @@ app.post("/api/vault/disconnect", validateAccessToken, async (req, res) => {
     (a) => a.connection === connection
   );
   if (!entry) {
-    return res.json({ unlinked: false, provider: "crm" });
+    return res.json({ unlinked: false, provider });
   }
 
   const deleteRes = await fetch(`https://${tenant.domain}/me/v1/connected-accounts/${entry.id}`, {
@@ -766,18 +980,22 @@ app.post("/api/vault/disconnect", validateAccessToken, async (req, res) => {
     const data = await deleteRes.json().catch(() => ({}));
     return res.status(deleteRes.status).json(data);
   }
-  res.json({ unlinked: true, provider: "crm" });
+  res.json({ unlinked: true, provider });
 });
 
 app.get("/api/vault/providers", validateAccessToken, async (req, res) => {
   const user = extractUser(req);
-  let linked = null;
-  try {
-    linked = await getToken(user.sub, "crm", req.tenant, user.accessToken);
-  } catch {
-    // Connection exists but doesn't allow API access (e.g. authentication-only) -- treat as not linked for display purposes.
+  const providers = [];
+  for (const provider of ["crm"]) {
+    try {
+      const linked = await getToken(user.sub, provider, req.tenant, user.accessToken);
+      if (linked) providers.push({ provider });
+    } catch {
+      // Connection exists but doesn't allow API access (e.g. authentication-only),
+      // or isn't configured for this provider -- treat as not linked for display purposes.
+    }
   }
-  res.json({ providers: linked ? [{ provider: "crm" }] : [] });
+  res.json({ providers });
 });
 
 // --- MCP Dev Endpoints ---
@@ -816,12 +1034,12 @@ app.get("/api/fga/tuples", (req, res) => {
 // for the OBO exchange so identity + FGA are enforced exactly as in chat.
 app.post("/api/mcp/test", validateAccessToken, async (req, res) => {
   const user = extractUser(req);
-  const { toolName, parameters } = req.body;
+  const { toolName, parameters, agent } = req.body;
   if (!toolName) {
     return res.status(400).json({ error: "toolName is required" });
   }
   try {
-    const result = await executeTool(toolName, parameters || {}, user.accessToken);
+    const result = await executeTool(toolName, parameters || {}, user.accessToken, agent);
     res.json({ success: true, result });
   } catch (err) {
     res.status(500).json({ success: false, error: err.message });
@@ -859,6 +1077,7 @@ app.listen(PORT, () => {
 
 startMCPServer();
 startCRMServer();
+startAcmeServer();
 
 // Hot-reload .env when it changes so new credentials are picked up
 // on the next request without restarting the server.

@@ -8,7 +8,7 @@
 // their device, and only after approval does the commit land.
 //
 // Flow:
-//   1. llm.js / simulator.js detects a non-standard commit and
+//   1. simulator.js detects a non-standard commit and
 //      calls initiateCIBA() instead of running the tool directly.
 //   2. initiateCIBA() POSTs to Auth0 /bc-authorize (live) or
 //      stores a pending request in-memory (simulation).
@@ -31,7 +31,7 @@
 //     message the rep sees on their device -- this is what makes the
 //     approval record meaningful ("Approve 25% discount + net-60 on
 //     share "Q3 Roadmap" with vendor@acme.com?" vs. generic).
-//   - initiateCIBA(): the entry point. Called from llm.js / simulator.js
+//   - initiateCIBA(): the entry point. Called from simulator.js
 //     after the non-standard-terms check fires.
 //   - checkCIBAStatus(): called by the frontend poll. Returns "pending",
 //     "approved" (with a token), or "denied".

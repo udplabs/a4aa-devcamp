@@ -1,4 +1,5 @@
 import { createMCPClient } from "../mcp/client.js";
+import { acmePort } from "../utils/publicUrl.js";
 
 // =============================================================
 // Tool Registry -- Nexus (Company Knowledge Assistant)
@@ -10,9 +11,8 @@ import { createMCPClient } from "../mcp/client.js";
 // for high-risk tools -- see ../middleware/agent-auth.js.
 //
 // This tool shape is framework-agnostic on purpose so
-// ../llm.js can swap the simulator/OpenAI path for the Claude
-// Agent SDK without touching the MCP, Token Vault, FGA, or CIBA
-// layers. See the FUTURE comment in ../llm.js.
+// ../simulator.js can be swapped for a real LLM agent without
+// touching the MCP, Token Vault, FGA, or CIBA layers.
 // =============================================================
 
 export const toolRegistry = {
@@ -79,10 +79,36 @@ export function getToolsForDisplay() {
 
 const mcpClient = createMCPClient();
 
-export async function executeTool(toolName, parameters, userAccessToken) {
-  console.log(`[Tools] Executing via MCP: ${toolName}`, parameters);
+export async function executeTool(toolName, parameters, userAccessToken, agent = "nexus") {
+  console.log(`[Tools] Executing via MCP: ${toolName}`, parameters, `(agent=${agent})`);
 
   try {
+    if (agent === "acme") {
+      const res = await fetch(
+        `http://localhost:${acmePort()}/api/call-tool`,
+        {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ name: toolName, arguments: parameters }),
+        }
+      );
+
+      if (!res.ok) {
+        const body = await res.json().catch(() => ({}));
+        if (body.error) {
+          throw new Error(body.error);
+        }
+        if (body.required) {
+          throw new Error(`MCP authorization failed: insufficient scope. Required: ${body.required}`);
+        }
+        throw new Error(`Acme tool call failed: ${res.statusText}`);
+      }
+
+      const body = await res.json();
+      console.log(`[Tools] Acme result:`, body.result);
+      return body.result;
+    }
+
     const result = await mcpClient.callTool(toolName, parameters, userAccessToken || "");
     console.log(`[Tools] MCP result:`, result);
     return result;

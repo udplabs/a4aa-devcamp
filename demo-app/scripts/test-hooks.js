@@ -168,8 +168,6 @@ function spawnAppServer(mockPort) {
     DEMO_API_CLIENT_SECRET: "mock-secret",
     DEMO_API_AUDIENCE: "https://mock-demo-audience",
     DEMO_API_APP_ID: "mock-app-id",
-    // Suppress LLM so server starts without an OpenAI key.
-    OPENAI_API_KEY: "",
   };
 
   const proc = spawn("node", ["server/index.js"], {

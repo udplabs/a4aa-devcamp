@@ -4,8 +4,10 @@
 // The CREATE hook receives `idp.management_credentials` for the
 // customer-identity (Auth0) tenant. We exchange those for a
 // Management API token and provision the lab's footprint:
-//   - resource servers (backend API + MCP API)
-//   - an M2M client (CIMD) with user-delegated OBO grant
+//   - resource servers (Nexus Agent API + Nexus MCP Server)
+//   - the MCP server's own Custom API client (Token Vault exchanger)
+//   - tenant settings Auth for MCP needs (resource parameter, iss,
+//     CIMD registration) and a domain-level login connection
 //   - a CIBA-enabled client
 //   - CRM OAuth2 connection (Token Vault storage NOT auto-enabled)
 //   - reconfigure the platform-created SPA app for the subdomain
@@ -71,7 +73,36 @@ async function mgmt(ctx, method, path, body, attempt = 0) {
 
 // ---- Resource servers (APIs) ------------------------------------
 
+export async function findResourceServersByName(ctx, name) {
+  const list = await mgmt(ctx, "GET", "/resource-servers?per_page=100");
+  const servers = Array.isArray(list) ? list : list?.resource_servers || [];
+  return servers.filter((rs) => rs.name === name);
+}
+
 export async function createResourceServer(ctx, opts) {
+  // Idempotency: a re-provision call with the same identifier should reuse
+  // the existing resource server rather than failing or duplicating it.
+  const byIdentifier = await mgmt(
+    ctx,
+    "GET",
+    `/resource-servers?identifier=${encodeURIComponent(opts.identifier)}`
+  );
+  const existing = (byIdentifier || []).find((rs) => rs.identifier === opts.identifier);
+  if (existing) {
+    console.log(`[provision] resource server ${opts.name} already exists (${existing.identifier}), reusing`);
+    return { id: existing.id, identifier: existing.identifier };
+  }
+
+  // Any OTHER resource server sharing this display name but a different
+  // identifier is stale (e.g. left over from a prior run under a different
+  // Codespace-forwarded origin) -- remove it so provisioning never produces
+  // two APIs named the same thing.
+  const stale = await findResourceServersByName(ctx, opts.name);
+  for (const rs of stale) {
+    console.log(`[provision] removing stale resource server ${opts.name} (${rs.identifier})`);
+    await mgmt(ctx, "DELETE", `/resource-servers/${rs.id}`);
+  }
+
   const body = {
     name: opts.name,
     identifier: opts.identifier,
@@ -84,6 +115,22 @@ export async function createResourceServer(ctx, opts) {
   if (opts.rbac) {
     body.enforce_policies = true;
     body.token_dialect = "access_token_authz";
+  }
+  // Agent as Principal (Early Access): opts a resource server into receiving
+  // sub_profile/client_profile claims, and act.sub = agent_id on OBO-issued
+  // tokens once the client is linked to an agent record.
+  if (opts.agentSubjectClaims) {
+    body.agent_subject_claims = "auth0-v1";
+  }
+  // Per-app authorization: a client (first- or third-party) gets no
+  // user-delegated access to this API until an admin creates a client
+  // grant for it. This is what makes the third-party trust decision in
+  // Module 03 an explicit, reviewable admin action.
+  if (opts.requireClientGrant) {
+    body.subject_type_authorization = {
+      user: { policy: "require_client_grant" },
+      client: { policy: "require_client_grant" },
+    };
   }
   const created = await mgmt(ctx, "POST", "/resource-servers", body);
   return { id: created.id, identifier: created.identifier };
@@ -106,6 +153,23 @@ export async function createClient(ctx, opts) {
   if (opts.async_approval_notification_channels) body.async_approval_notification_channels = opts.async_approval_notification_channels;
   const created = await mgmt(ctx, "POST", "/clients", body);
   return created;
+}
+
+export async function getClient(ctx, clientId, fields) {
+  const qs = fields ? `?fields=${fields.join(",")}&include_fields=true` : "";
+  return mgmt(ctx, "GET", `/clients/${encodeURIComponent(clientId)}${qs}`);
+}
+
+// CIMD clients are addressed by their CIMD URL (external_client_id); the
+// Management API still assigns them an internal client_id.
+export async function findClientByExternalId(ctx, externalClientId) {
+  const list = await mgmt(
+    ctx,
+    "GET",
+    `/clients?external_client_id=${encodeURIComponent(externalClientId)}`
+  );
+  const clients = Array.isArray(list) ? list : list?.clients || [];
+  return clients.find((c) => c.external_client_id === externalClientId) || null;
 }
 
 export async function updateClient(ctx, clientId, patch) {
@@ -143,14 +207,45 @@ export async function deleteDemoUser(ctx, email) {
   }
 }
 
-// Find and delete any CIMD native app registered for this lab by name.
-// The client_id is a URL so we look it up by client_name instead.
-export async function deleteCimdApp(ctx) {
+// Legacy cleanup: earlier versions of this lab registered a CIMD native app
+// (client_id = the /.well-known/client-metadata URL) under this display name.
+// Agent as Principal replaced that flow, but tenants provisioned before the
+// switch may still have one lying around -- delete it if found, no-op otherwise.
+export async function deleteLegacyCimdApp(ctx) {
   const clients = await mgmt(ctx, "GET", "/clients?fields=client_id,name&page=0&per_page=100").catch(() => []);
   const cimd = (clients || []).find(c => c.name === "Nexus Agent (DevCamp)");
   if (cimd) {
     await mgmt(ctx, "DELETE", `/clients/${encodeURIComponent(cimd.client_id)}`);
-    console.log(`[provision] deleted CIMD app: ${cimd.client_id}`);
+    console.log(`[provision] deleted legacy CIMD app: ${cimd.client_id}`);
+  }
+}
+
+// ---- Agents (Agent as Principal, Early Access) -------------------
+
+// Find the agent record registered for this lab by name. Auth0 does not
+// support filtering /api/v2/agents by name server-side, and the endpoint
+// uses cursor pagination (take/from), not page/per_page -- so page through
+// with the cursor and filter client-side (same pattern as deleteLegacyCimdApp
+// above).
+export async function findAgentByName(ctx, name) {
+  let cursor;
+  do {
+    const qs = new URLSearchParams({ take: "100" });
+    if (cursor) qs.set("from", cursor);
+    const result = await mgmt(ctx, "GET", `/agents?${qs.toString()}`);
+    const agents = result?.agents || [];
+    const found = agents.find((a) => a.name === name);
+    if (found) return found;
+    cursor = result?.next;
+  } while (cursor);
+  return null;
+}
+
+export async function deleteAgentByName(ctx, name) {
+  const agent = await findAgentByName(ctx, name);
+  if (agent) {
+    await mgmt(ctx, "DELETE", `/agents/${encodeURIComponent(agent.agent_id)}`);
+    console.log(`[provision] deleted agent: ${agent.agent_id} (${name})`);
   }
 }
 
@@ -187,6 +282,56 @@ export async function grantClientToApi(ctx, clientId, audience, scopes, opts = {
   await mgmt(ctx, "POST", "/client-grants", body);
 }
 
+export async function listClientGrants(ctx, clientId, audience) {
+  const qs = new URLSearchParams({ client_id: clientId });
+  if (audience) qs.set("audience", audience);
+  const list = await mgmt(ctx, "GET", `/client-grants?${qs.toString()}`);
+  return Array.isArray(list) ? list : list?.client_grants || [];
+}
+
+// ---- Tenant settings (Auth for MCP prerequisites) ----------------
+
+export async function getTenantSettings(ctx) {
+  return mgmt(ctx, "GET", "/tenants/settings");
+}
+
+// The three toggles Auth for MCP relies on (Dashboard → Settings → Advanced):
+//   - Resource Parameter Compatibility Profile: accept RFC 8707 `resource`
+//     in place of Auth0's `audience` (MCP clients MUST send `resource`).
+//   - Include Issuer in Authorization Responses: RFC 9207 `iss`, which
+//     protects MCP clients against mix-up attacks.
+//   - Client ID Metadata Document Registration: advertises
+//     client_id_metadata_document_supported in the AS metadata and lets
+//     admins import CIMD clients (Early Access).
+export async function enableAuthForMcpTenantSettings(ctx) {
+  await mgmt(ctx, "PATCH", "/tenants/settings", {
+    resource_parameter_profile: "compatibility",
+    authorization_response_iss_parameter_supported: true,
+  });
+  // Sent separately: if the tenant isn't in the CIMD Early Access program
+  // this field is rejected, and that must not undo the two settings above.
+  await mgmt(ctx, "PATCH", "/tenants/settings", {
+    client_id_metadata_document_supported: true,
+  });
+}
+
+// ---- Connections ------------------------------------------------
+
+// Third-party applications (including every CIMD client) can only log
+// users in through domain-level connections.
+export async function promoteConnectionToDomainLevel(ctx, name) {
+  const list = await mgmt(ctx, "GET", `/connections?name=${encodeURIComponent(name)}`);
+  const conn = (list || [])[0];
+  if (!conn?.id) throw new Error(`Connection ${name} not found`);
+  await mgmt(ctx, "PATCH", `/connections/${conn.id}`, { is_domain_connection: true });
+  return conn.id;
+}
+
+export async function getConnectionByName(ctx, name) {
+  const list = await mgmt(ctx, "GET", `/connections?name=${encodeURIComponent(name)}`);
+  return (list || [])[0] || null;
+}
+
 // ---- Token Vault connections (Lab 4) ----------------------------
 
 // Creates a social/OAuth2 connection. Pass tokenVault: true to
@@ -194,11 +339,28 @@ export async function grantClientToApi(ctx, clientId, audience, scopes, opts = {
 // omitted, Token Vault must be enabled manually in the Dashboard
 // (the deliberate "aha" step in Lab 03). Returns the connection name.
 export async function createVaultConnection(ctx, opts) {
+  const existing = await getConnectionByName(ctx, opts.name);
+  if (existing) {
+    // Re-sync enabled_clients on every provision run -- the MCP server
+    // client (and its id) is recreated each time (see createClient), so a
+    // stale list here leaves the connection authorizing a now-orphaned
+    // client instead of the one vault.js actually exchanges with.
+    console.log(`[provision] connection ${opts.name} already exists, syncing enabled_clients`);
+    await mgmt(ctx, "PATCH", `/connections/${existing.id}`, {
+      enabled_clients: opts.enabledClients,
+    });
+    return existing.name;
+  }
   const options = {
     client_id: opts.clientId,
     client_secret: opts.clientSecret,
     scope: opts.scopes.join(" "),
     token_endpoint_auth_method: "client_secret_post",
+    // This connection exists only for Token Vault linking via the Connected
+    // Accounts flow -- it must not double as a primary sign-in option, or a
+    // user clicking it on the login screen gets logged in without Auth0
+    // ever storing the refresh token Token Vault needs.
+    show_as_button: false,
     // Required by Auth0 for the oauth2 strategy even when used purely for Token Vault.
     scripts: {
       fetchUserProfile: [
@@ -220,6 +382,13 @@ export async function createVaultConnection(ctx, opts) {
     strategy: opts.strategy,
     options,
     enabled_clients: opts.enabledClients,
+    // show_as_button only hides the button on Universal Login -- it does
+    // NOT stop /authorize?connection=... from logging a user in through
+    // this connection. These Purpose fields are what actually restrict it
+    // to Connected Accounts linking, so a stray login attempt can't create
+    // a parallel identity instead of a Token Vault connected account.
+    authentication: { active: false },
+    connected_accounts: { active: true },
   });
   return created.name;
 }
@@ -320,5 +489,15 @@ export async function deleteResourceServerByIdentifier(ctx, identifier) {
   // when the identifier query param doesn't produce an exact match.
   for (const rs of list || []) {
     if (rs?.id && rs.identifier === identifier) await mgmt(ctx, "DELETE", `/resource-servers/${rs.id}`);
+  }
+}
+
+// Catches resource servers left behind under a stale identifier (e.g. a
+// prior run's Codespace-forwarded origin) that deleteResourceServerByIdentifier
+// alone wouldn't find, since Auth0 only dedups by identifier, not name.
+export async function deleteResourceServerByName(ctx, name) {
+  const servers = await findResourceServersByName(ctx, name);
+  for (const rs of servers) {
+    if (rs?.id) await mgmt(ctx, "DELETE", `/resource-servers/${rs.id}`);
   }
 }

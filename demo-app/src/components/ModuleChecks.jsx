@@ -6,29 +6,28 @@ import { useRuntimeConfig } from "../config/runtimeConfig";
 // Returns { checks, allPassed } or throws.
 async function runChecks(moduleId, { isAuthenticated, getAccessTokenSilently, getIdTokenClaims, audience }) {
   switch (moduleId) {
-    case "00": {
-      const r = await fetch("/api/setup/status");
-      const d = await r.json();
-      return {
-        checks: [
-          { id: "provisioned", name: "Auth0 resources provisioned", pass: !!d.isProvisioned,
-            message: d.isProvisioned ? "Resources provisioned" : "Click Provision Resources to set up Auth0" },
-        ],
-      };
-    }
-
     case "01": {
       const r = await fetch("/api/verify/module01");
       return await r.json();
     }
 
     case "02": {
-      const checks = [];
+      const r = await fetch("/api/verify/module02");
+      return await r.json();
+    }
 
-      // Backend check: tenant-level MFA customization flag
-      const r02 = await fetch("/api/verify/module02");
-      const d02 = await r02.json();
-      checks.push(...d02.checks);
+    case "03": {
+      const r = await fetch("/api/verify/module03");
+      return await r.json();
+    }
+
+    case "04": {
+      const r = await fetch("/api/verify/module04");
+      return await r.json();
+    }
+
+    case "05": {
+      const checks = [];
 
       checks.push({
         id: "authenticated", name: "User is authenticated",
@@ -44,7 +43,7 @@ async function runChecks(moduleId, { isAuthenticated, getAccessTokenSilently, ge
           const payload = JSON.parse(atob(padded));
           // The SPA requested this token for the Nexus backend audience
           // above (`audience`), not the MCP server audience -- that one is
-          // only ever seen server-side, after the OBO exchange in Module 04.
+          // only ever seen server-side, after the OBO exchange in Module 05.
           const hasAud = Array.isArray(payload.aud)
             ? payload.aud.includes(audience)
             : payload.aud === audience;
@@ -69,30 +68,23 @@ async function runChecks(moduleId, { isAuthenticated, getAccessTokenSilently, ge
           checks.push({ id: "jwt_aud", name: "JWT contains Nexus API audience", pass: false, message: e.message });
         }
       }
+
+      // Backend check: Acme's consent flow and MCP-server-scoped token.
+      const r05 = await fetch("/api/verify/module05");
+      const d05 = await r05.json();
+      checks.push(...d05.checks);
+
       return { checks };
     }
 
-    case "03": {
-      const r = await fetch("/api/verify/module03");
-      return await r.json();
-    }
-
-    case "04": {
-      const r = await fetch("/api/verify/module04");
-      return await r.json();
-    }
-
-    case "05":
-      // Quiz handled inline — runChecks is not called for this module.
-      return { checks: [] };
-
     case "06": {
-      return {
-        checks: [
-          { id: "completed", name: "End-to-end flow completed", pass: true,
-            message: "Mark as complete once you have run the full scenario from login to document share" },
-        ],
-      };
+      const r = await fetch("/api/verify/module06");
+      return await r.json();
+    }
+
+    case "07": {
+      const r = await fetch("/api/verify/module07");
+      return await r.json();
     }
 
     default:
@@ -127,18 +119,18 @@ const FGA_QUIZ = {
   question: "Why can Alice read the Q3 Roadmap but Bob cannot?",
   options: [
     { id: "a", label: "Alice has the 'engineer' role in Auth0 RBAC; Bob has 'employee' only" },
-    { id: "b", label: "Alice is a member of department:engineering, which has viewer on document:q3-roadmap — Bob has no department membership" },
+    { id: "b", label: "Alice has a direct editor tuple on document:q3-roadmap (alice editor document:q3-roadmap) — Bob has no tuple on that document" },
     { id: "c", label: "Alice's JWT contains mcp:docs:read; Bob's token is missing that scope" },
     { id: "d", label: "Alice is listed as owner in the FGA model definition; Bob is not" },
   ],
   correct: "b",
 };
 
-function FGAQuiz({ onPass }) {
+function FGAQuiz({ onPass, passed }) {
   const [selected, setSelected] = useState(null);
   const [submitted, setSubmitted] = useState(false);
-  const correct = submitted && selected === FGA_QUIZ.correct;
-  const wrong = submitted && selected !== FGA_QUIZ.correct;
+  const correct = passed || (submitted && selected === FGA_QUIZ.correct);
+  const wrong = !passed && submitted && selected !== FGA_QUIZ.correct;
 
   function handleSubmit() {
     setSubmitted(true);
@@ -148,10 +140,10 @@ function FGAQuiz({ onPass }) {
   return (
     <div className="module-checks">
       <div className="module-checks-header">
-        <h3 className="module-checks-title">{correct ? "✓ Module complete" : "Quick knowledge check"}</h3>
+        <h3 className="module-checks-title">{correct ? "✓ Part B complete (FGA)" : "Part B knowledge check (FGA)"}</h3>
       </div>
       <p className="fga-quiz-hint">
-        This module has no automated Run Checks step. Answer the question below and submit it to unlock the chat.
+        This part has no automated Run Checks step. Answer the question below and submit it to unlock the chat.
       </p>
       <p className="fga-quiz-question">{FGA_QUIZ.question}</p>
       <ul className="fga-quiz-options">
@@ -181,7 +173,7 @@ function FGAQuiz({ onPass }) {
         </button>
       )}
       {wrong && <p className="fga-quiz-feedback fga-quiz-feedback--wrong">Incorrect — review the authorization model and try again.</p>}
-      {correct && <p className="fga-quiz-feedback fga-quiz-feedback--correct">Correct. Department-membership inheritance is the key FGA concept in this module.</p>}
+      {correct && <p className="fga-quiz-feedback fga-quiz-feedback--correct">Correct. A direct editor relationship tuple is the key FGA concept in this module.</p>}
     </div>
   );
 }
@@ -190,11 +182,19 @@ export function ModuleChecks({ moduleId, onComplete }) {
   const [state, setState] = useState("idle"); // idle | running | done
   const [checks, setChecks] = useState([]);
   const [allPassed, setAllPassed] = useState(false);
+  const [quizPassed, setQuizPassed] = useState(false);
   const { isAuthenticated, getAccessTokenSilently, getIdTokenClaims } = useAuth0Safe();
   const { audience } = useRuntimeConfigSafe();
 
-  if (moduleId === "05") {
-    return <FGAQuiz onPass={() => { if (onComplete) onComplete("05"); }} />;
+  // Module "07" (lab-guide/07-ciba-and-fga.md) merges two parts into one
+  // checkable module: Part A (CIBA) has an automated backend check
+  // (/api/verify/module07 below); Part B (FGA) is read-through only and
+  // is gated by a knowledge-check quiz instead. The module is complete
+  // only once both parts pass.
+  const hasFgaQuiz = moduleId === "07";
+
+  function maybeComplete(cibaOk, quizOk) {
+    if (onComplete && cibaOk && quizOk) onComplete(moduleId);
   }
 
   async function handleRun() {
@@ -205,7 +205,11 @@ export function ModuleChecks({ moduleId, onComplete }) {
       setChecks(result.checks);
       setAllPassed(passed);
       setState("done");
-      if (passed && onComplete) onComplete(moduleId);
+      if (hasFgaQuiz) {
+        maybeComplete(passed, quizPassed);
+      } else if (passed && onComplete) {
+        onComplete(moduleId);
+      }
     } catch (err) {
       setChecks([{ id: "error", name: "Check failed", pass: false, message: err.message }]);
       setAllPassed(false);
@@ -213,11 +217,13 @@ export function ModuleChecks({ moduleId, onComplete }) {
     }
   }
 
+  const moduleComplete = hasFgaQuiz ? allPassed && quizPassed : allPassed;
+
   return (
     <div className="module-checks">
       <div className="module-checks-header">
         <h3 className="module-checks-title">
-          {allPassed ? "✓ Module complete" : "Verify your setup"}
+          {moduleComplete ? "✓ Module complete" : hasFgaQuiz ? "Part A: Verify your setup (CIBA)" : "Verify your setup"}
         </h3>
         {state !== "running" && (
           <button
@@ -246,10 +252,20 @@ export function ModuleChecks({ moduleId, onComplete }) {
         </ul>
       )}
 
-      {state === "done" && allPassed && (
+      {state === "done" && allPassed && !hasFgaQuiz && (
         <p className="module-checks-success">
           All checks passed. This module is complete.
         </p>
+      )}
+
+      {hasFgaQuiz && (
+        <FGAQuiz
+          passed={quizPassed}
+          onPass={() => {
+            setQuizPassed(true);
+            maybeComplete(allPassed, true);
+          }}
+        />
       )}
     </div>
   );

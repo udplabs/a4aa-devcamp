@@ -3,8 +3,11 @@ import { marked } from "marked";
 import { ModuleChecks } from "./ModuleChecks";
 import { useLabProgress } from "../hooks/useLabProgress";
 
-// Modules that show a Run Checks / knowledge-check / completion widget
-const CHECKABLE_MODULES = ["00", "01", "02", "03", "04", "05", "06"];
+// Modules that show a Run Checks / knowledge-check / completion widget.
+// Module 08 (End-to-End) is a manual walkthrough/summary with no automated
+// check, and resolves to a null `module` id from guide.js's LABS array, so
+// it's naturally excluded without needing to be listed here.
+const CHECKABLE_MODULES = ["01", "02", "03", "04", "05", "06", "07"];
 
 export function LabGuide({ onClose }) {
   const [labs, setLabs] = useState([]);
